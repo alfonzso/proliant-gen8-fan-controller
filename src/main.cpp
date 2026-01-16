@@ -19,7 +19,7 @@
 
 // === PIN DEFINITIONS ===
 #define HP_PWM_IN D7    // GPIO13 - HP server PWM signal (input)
-#define FAN_PWM_OUT D1  // GPIO5 - Arctic fan PWM (output)
+#define FAN_PWM_OUT D6  // GPIO5 - Arctic fan PWM (output)
 
 // === SETTINGS ===
 #define HP_THRESHOLD 75  // If HP requests more than this (%), override disables
@@ -144,7 +144,7 @@ byte stabilizePwm(byte raw) {
 }
 
 // === FAN CONTROL ===
-void updateFan() {
+void updateFanOLD() {
     static unsigned long lastUpdate = 0;
 
     if (millis() - lastUpdate < 250) return;
@@ -161,12 +161,18 @@ void updateFan() {
     }
 
     // do not write and read pwm in same time
-    analogWrite(FAN_PWM_OUT, 0);
-    delayMicroseconds(100);
+    // analogWrite(FAN_PWM_OUT, 0);
+    // delayMicroseconds(100);
+
+    pinMode(FAN_PWM_OUT, INPUT);
+    delayMicroseconds(150);
 
     byte _hpPwmRaw = GetPWM(HP_PWM_IN);
+
+    pinMode(FAN_PWM_OUT, OUTPUT);
+    analogWrite(FAN_PWM_OUT, currentFanPwm);
+
     if (_hpPwmRaw == 255) {
-        analogWrite(FAN_PWM_OUT, currentFanPwm);
         return;
     }
 
@@ -179,11 +185,83 @@ void updateFan() {
     analogWrite(FAN_PWM_OUT, map(currentFanPwm, 0, 100, 0, 255));
 }
 
+#define SAMPLE_INTERVAL_MS 250  // mérés gyakorisága
+#define APPLY_INTERVAL_MS 1500  // venti állítás gyakorisága
+#define HYSTERESIS 2            // %-ban
+#define MAX_RAW_STEP 5          // egy lépésben max ekkora ugrás
+#define CONFIRM_COUNT 3         // ennyiszer kell egymás után jönnie
+
+unsigned long lastSampleMs = 0;
+unsigned long lastApplyMs = 0;
+
+// int currentFanPwm = 0;   // 0..100
+// uint8_t hpPwmRaw = 0;
+
+// EMA fixpontos (0..100 skála)
+int hpPwmFiltered = 0;
+int targetFanPwm = 0;
+
+// GPT FAN Sample + EMA
+void updateFan() {
+    unsigned long now = millis();
+    static uint8_t jumpCounter = 0;
+
+    if (now - lastSampleMs >= SAMPLE_INTERVAL_MS) {
+        lastSampleMs = now;
+
+        // tri-state, hogy ne zavarjon a PWM OUT
+        pinMode(FAN_PWM_OUT, INPUT);
+        delayMicroseconds(150);
+
+        uint8_t raw = GetPWM(HP_PWM_IN);
+        hpPwmRaw = raw;
+
+        pinMode(FAN_PWM_OUT, OUTPUT);
+
+        if (raw != 255) {
+            int delta = raw - hpPwmFiltered;
+
+            if (abs(delta) <= MAX_RAW_STEP) {
+                // normál eset: reseteljük a számlálót
+                jumpCounter = 0;
+
+                hpPwmFiltered = (hpPwmFiltered * 7 + raw * 3) / 10;
+            } else {
+                // nagy ugrás → gyanús
+                jumpCounter++;
+
+                if (jumpCounter >= CONFIRM_COUNT) {
+                    // OK, ez már VALÓDI változás
+                    hpPwmFiltered = (hpPwmFiltered * 7 + raw * 3) / 10;
+                    jumpCounter = 0;
+
+                    telnet_logf("CONFIRMED JUMP raw=%d\n", raw);
+                } else {
+                    // még várunk, ignoráljuk
+                    telnet_logf("WAIT raw=%d ema=%d (%d/%d)\n", raw,
+                                hpPwmFiltered, jumpCounter, CONFIRM_COUNT);
+                }
+            }
+        }
+    }
+
+    targetFanPwm = 100 - hpPwmFiltered;
+
+    if (now - lastApplyMs >= APPLY_INTERVAL_MS) {
+        lastApplyMs = now;
+
+        if (abs(targetFanPwm - currentFanPwm) >= HYSTERESIS) {
+            currentFanPwm = targetFanPwm;
+
+            analogWrite(FAN_PWM_OUT, map(currentFanPwm, 0, 100, 0, 255));
+            telnet_logf("Raw:%d EMA:%d Fan:%d\n", hpPwmRaw, hpPwmFiltered,
+                        currentFanPwm);
+        }
+    }
+}
+
 // === WEB HANDLERS ===
 void handleRoot() {
-    //     char buffer[2048];  // elég nagy buffer
-    //     sprintf(buffer, WEBPAGE_TEMPLATE, HP_THRESHOLD);
-    // server.send(200, "text/html", buffer);
     String html = WEBPAGE_HTML;
     html.replace("{{HP_THRESHOLD}}", String(HP_THRESHOLD));
     server.send(200, "text/html", html);
