@@ -111,7 +111,7 @@ void saveSettings() {
 }
 
 // === PWM READING ===
-byte GetPWM(byte pin) {
+byte GetPWMOLD(byte pin) {
     unsigned long highTime = pulseIn(pin, HIGH, 2000UL);
     unsigned long lowTime = pulseIn(pin, LOW, 2000UL);
 
@@ -122,6 +122,45 @@ byte GetPWM(byte pin) {
     if (period < 35 || period > 45) return 255;
 
     return (100 * highTime) / period;
+}
+
+byte GetPWM(byte pin) {
+    byte readings[3];
+    int count = 0;
+
+    for (int i = 0; i < 5 && count < 3; i++) {
+        unsigned long highTime = pulseIn(pin, HIGH, 2000UL);
+        unsigned long lowTime = pulseIn(pin, LOW, 2000UL);
+
+        if (highTime == 0 || lowTime == 0) continue;
+        unsigned long period = highTime + lowTime;
+        if (period < 35 || period > 45) continue;
+
+        readings[count++] = (100 * highTime) / period;
+    }
+
+    if (count == 0) return 255;
+    if (count == 1) return readings[0];
+    if (count == 2) return (readings[0] + readings[1]) / 2;
+
+    // 3 elem: median
+    if (readings[0] > readings[1]) {
+        byte t = readings[0];
+        readings[0] = readings[1];
+        readings[1] = t;
+    }
+    if (readings[1] > readings[2]) {
+        byte t = readings[1];
+        readings[1] = readings[2];
+        readings[2] = t;
+    }
+    if (readings[0] > readings[1]) {
+        byte t = readings[0];
+        readings[0] = readings[1];
+        readings[1] = t;
+    }
+
+    return readings[1];  // középső
 }
 
 byte stabilizePwm(byte raw) {
@@ -185,7 +224,7 @@ void updateFanOLD() {
     analogWrite(FAN_PWM_OUT, map(currentFanPwm, 0, 100, 0, 255));
 }
 
-#define SAMPLE_INTERVAL_MS 250  // mérés gyakorisága
+#define SAMPLE_INTERVAL_MS 150  // mérés gyakorisága
 #define APPLY_INTERVAL_MS 1500  // venti állítás gyakorisága
 #define HYSTERESIS 2            // %-ban
 #define MAX_RAW_STEP 5          // egy lépésben max ekkora ugrás
@@ -206,57 +245,76 @@ void updateFan() {
     unsigned long now = millis();
     static uint8_t jumpCounter = 0;
 
+    // --- SAMPLING ---
     if (now - lastSampleMs >= SAMPLE_INTERVAL_MS) {
         lastSampleMs = now;
 
-        // tri-state, hogy ne zavarjon a PWM OUT
         pinMode(FAN_PWM_OUT, INPUT);
         delayMicroseconds(150);
-
-        uint8_t raw = GetPWM(HP_PWM_IN);
+        uint8_t raw = GetPWM(HP_PWM_IN);  // már median szűrt
         hpPwmRaw = raw;
-
         pinMode(FAN_PWM_OUT, OUTPUT);
 
         if (raw != 255) {
-            int delta = raw - hpPwmFiltered;
-
-            if (abs(delta) <= MAX_RAW_STEP) {
-                // normál eset: reseteljük a számlálót
-                jumpCounter = 0;
-
-                hpPwmFiltered = (hpPwmFiltered * 7 + raw * 3) / 10;
-            } else {
-                // nagy ugrás → gyanús
-                jumpCounter++;
-
-                if (jumpCounter >= CONFIRM_COUNT) {
-                    // OK, ez már VALÓDI változás
-                    hpPwmFiltered = (hpPwmFiltered * 7 + raw * 3) / 10;
-                    jumpCounter = 0;
-
-                    telnet_logf("CONFIRMED JUMP raw=%d\n", raw);
-                } else {
-                    // még várunk, ignoráljuk
-                    telnet_logf("WAIT raw=%d ema=%d (%d/%d)\n", raw,
-                                hpPwmFiltered, jumpCounter, CONFIRM_COUNT);
-                }
-            }
+            hpPwmFiltered = (hpPwmFiltered * 4 + raw) / 5;  // EMA
         }
     }
 
-    targetFanPwm = 100 - hpPwmFiltered;
+    // if (now - lastSampleMs >= SAMPLE_INTERVAL_MS) {
+    //     lastSampleMs = now;
+
+    //     // tri-state, hogy ne zavarjon a PWM OUT
+    //     pinMode(FAN_PWM_OUT, INPUT);
+    //     delayMicroseconds(150);
+
+    //     uint8_t raw = GetPWM(HP_PWM_IN);
+    //     hpPwmRaw = raw;
+
+    //     pinMode(FAN_PWM_OUT, OUTPUT);
+
+    //     if (raw != 255) {
+    //         int delta = raw - hpPwmFiltered;
+
+    //         if (abs(delta) <= MAX_RAW_STEP) {
+    //             // normál eset: reseteljük a számlálót
+    //             jumpCounter = 0;
+
+    //             hpPwmFiltered = (hpPwmFiltered * 8 + raw * 2) / 10;
+    //         } else {
+    //             // nagy ugrás → gyanús
+    //             jumpCounter++;
+
+    //             if (jumpCounter >= CONFIRM_COUNT) {
+    //                 // OK, ez már VALÓDI változás
+    //                 hpPwmFiltered = (hpPwmFiltered * 8 + raw * 2) / 10;
+    //                 jumpCounter = 0;
+
+    //                 telnet_logf("CONFIRMED JUMP raw=%d\n", raw);
+    //             } else {
+    //                 // még várunk, ignoráljuk
+    //                 telnet_logf("WAIT raw=%d ema=%d (%d/%d)\n", raw,
+    //                             hpPwmFiltered, jumpCounter, CONFIRM_COUNT);
+    //             }
+    //         }
+    //     }
+    // }
 
     if (now - lastApplyMs >= APPLY_INTERVAL_MS) {
         lastApplyMs = now;
+        targetFanPwm = 100 - hpPwmFiltered;
 
-        if (abs(targetFanPwm - currentFanPwm) >= HYSTERESIS) {
+        // Override logika
+        if (targetFanPwm >= HP_THRESHOLD) {
             currentFanPwm = targetFanPwm;
-
-            analogWrite(FAN_PWM_OUT, map(currentFanPwm, 0, 100, 0, 255));
-            telnet_logf("Raw:%d EMA:%d Fan:%d\n", hpPwmRaw, hpPwmFiltered,
-                        currentFanPwm);
+        } else if (overrideEnabled) {
+            currentFanPwm = overrideFanSpeed;
+        } else if (abs(targetFanPwm - currentFanPwm) >= HYSTERESIS) {
+            currentFanPwm = targetFanPwm;
         }
+
+        analogWrite(FAN_PWM_OUT, map(currentFanPwm, 0, 100, 0, 255));
+        telnet_logf("Raw:%d EMA:%d Fan:%d\n", hpPwmRaw, hpPwmFiltered,
+                    currentFanPwm);
     }
 }
 
