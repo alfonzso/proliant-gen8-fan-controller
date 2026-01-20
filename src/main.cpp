@@ -243,78 +243,39 @@ int targetFanPwm = 0;
 // GPT FAN Sample + EMA
 void updateFan() {
     unsigned long now = millis();
-    static uint8_t jumpCounter = 0;
 
     // --- SAMPLING ---
-    if (now - lastSampleMs >= SAMPLE_INTERVAL_MS) {
+    if (now - lastSampleMs >= SAMPLE_INTERVAL_MS && !overrideEnabled) {
         lastSampleMs = now;
 
         pinMode(FAN_PWM_OUT, INPUT);
-        delayMicroseconds(150);
-        uint8_t raw = GetPWM(HP_PWM_IN);  // már median szűrt
+        delayMicroseconds(250);
+        uint8_t raw = GetPWM(HP_PWM_IN); 
         hpPwmRaw = raw;
         pinMode(FAN_PWM_OUT, OUTPUT);
 
-        if (raw != 255) {
-            hpPwmFiltered = (hpPwmFiltered * 4 + raw) / 5;  // EMA
-        }
+        if (raw == 255) return;
+
+        hpPwmFiltered = (hpPwmFiltered * 4 + raw) / 5;  // EMA
     }
-
-    // if (now - lastSampleMs >= SAMPLE_INTERVAL_MS) {
-    //     lastSampleMs = now;
-
-    //     // tri-state, hogy ne zavarjon a PWM OUT
-    //     pinMode(FAN_PWM_OUT, INPUT);
-    //     delayMicroseconds(150);
-
-    //     uint8_t raw = GetPWM(HP_PWM_IN);
-    //     hpPwmRaw = raw;
-
-    //     pinMode(FAN_PWM_OUT, OUTPUT);
-
-    //     if (raw != 255) {
-    //         int delta = raw - hpPwmFiltered;
-
-    //         if (abs(delta) <= MAX_RAW_STEP) {
-    //             // normál eset: reseteljük a számlálót
-    //             jumpCounter = 0;
-
-    //             hpPwmFiltered = (hpPwmFiltered * 8 + raw * 2) / 10;
-    //         } else {
-    //             // nagy ugrás → gyanús
-    //             jumpCounter++;
-
-    //             if (jumpCounter >= CONFIRM_COUNT) {
-    //                 // OK, ez már VALÓDI változás
-    //                 hpPwmFiltered = (hpPwmFiltered * 8 + raw * 2) / 10;
-    //                 jumpCounter = 0;
-
-    //                 telnet_logf("CONFIRMED JUMP raw=%d\n", raw);
-    //             } else {
-    //                 // még várunk, ignoráljuk
-    //                 telnet_logf("WAIT raw=%d ema=%d (%d/%d)\n", raw,
-    //                             hpPwmFiltered, jumpCounter, CONFIRM_COUNT);
-    //             }
-    //         }
-    //     }
-    // }
 
     if (now - lastApplyMs >= APPLY_INTERVAL_MS) {
         lastApplyMs = now;
         targetFanPwm = 100 - hpPwmFiltered;
 
-        // Override logika
-        if (targetFanPwm >= HP_THRESHOLD) {
-            currentFanPwm = targetFanPwm;
-        } else if (overrideEnabled) {
+        // // Override logika
+        // if (targetFanPwm >= HP_THRESHOLD) {
+        //     currentFanPwm = targetFanPwm;
+        // } else
+        if (overrideEnabled) {
             currentFanPwm = overrideFanSpeed;
         } else if (abs(targetFanPwm - currentFanPwm) >= HYSTERESIS) {
             currentFanPwm = targetFanPwm;
         }
 
         analogWrite(FAN_PWM_OUT, map(currentFanPwm, 0, 100, 0, 255));
-        telnet_logf("Raw:%d EMA:%d Fan:%d\n", hpPwmRaw, hpPwmFiltered,
-                    currentFanPwm);
+        telnet_logf("Raw:%d EMA:%d invertedEMA:%d Fan:%d\n", hpPwmRaw,
+                    hpPwmFiltered, targetFanPwm, currentFanPwm);
     }
 }
 
@@ -328,7 +289,7 @@ void handleRoot() {
 void handleStatus() {
     String json = "{";
     json += "\"hpRaw\":" + String(hpPwmRaw) + ",";
-    json += "\"hpValid\":" + String(validPwmOfHPE) + ",";
+    json += "\"hpValid\":" + String(targetFanPwm) + ",";
     json += "\"fanPwm\":" + String(currentFanPwm) + ",";
     json += "\"override\":" + String(overrideEnabled ? "true" : "false") + ",";
     json += "\"fanSpeed\":" + String(overrideFanSpeed);
